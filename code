@@ -1,0 +1,636 @@
+import os
+import json
+import random
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow.keras import layers, models, callbacks, regularizers
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from scipy.ndimage import gaussian_filter, zoom
+
+# Smooth image rendering everywhere by default
+mpl.rcParams.update({
+    "image.interpolation": "bilinear",
+    "image.resample": True,
+})
+
+# SSIM (offline)
+try:
+    from skimage.metrics import structural_similarity as ssim
+    SKIMAGE_OK = True
+except Exception as e:
+    print("Warning: scikit-image not available; SSIM will be skipped.", e)
+    SKIMAGE_OK = False
+
+# =======================
+# REPRODUCIBILITY
+# =======================
+SEED = 42
+os.environ["PYTHONHASHSEED"] = str(SEED)
+os.environ["TF_DETERMINISTIC_OPS"] = "1"
+np.random.seed(SEED)
+random.seed(SEED)
+tf.random.set_seed(SEED)
+tf.config.threading.set_intra_op_parallelism_threads(1)
+tf.config.threading.set_inter_op_parallelism_threads(1)
+
+### CONFIGURATION ###
+max_events_per_source = 3000
+case_label = 'trial'
+
+input_file_path = r"/work/ws-tmp/g058378-Project/files/uncertainity/s2405e3k_processed.csv"
+output_folder = os.path.abspath(os.path.join(
+    r"/work/ws-tmp/g058378-Project/results/uncertainity", case_label, "6.1(2405)rndmshfle"
+))
+os.makedirs(output_folder, exist_ok=True)
+print(f"Output folder: {output_folder}")
+
+# -----------------------
+# PLOTTING HELPERS
+# -----------------------
+def plot_training_history(history):
+    hist = history.history
+    epochs = range(1, len(hist.get('loss', [])) + 1)
+
+    plt.figure(figsize=(12, 4))
+
+    # --- Loss ---
+    plt.subplot(1, 2, 1)
+    if 'loss' in hist:
+        plt.plot(range(1, len(hist['loss']) + 1), hist['loss'], label='Training Loss')
+    if 'val_loss' in hist:
+        plt.plot(range(1, len(hist['val_loss']) + 1), hist['val_loss'], label='Validation Loss')
+    plt.title('Loss')
+    plt.xlabel('Epochs'); plt.ylabel('Loss'); plt.legend()
+
+    # --- Aux metrics (auto-detect) ---
+    plt.subplot(1, 2, 2)
+    metric_keys = [k for k in hist.keys() if k not in ('loss', 'val_loss') and not k.startswith('val_')]
+    if metric_keys:
+        for m in metric_keys:
+            plt.plot(range(1, len(hist[m]) + 1), hist[m], label=m)
+            vm = f'val_{m}'
+            if vm in hist:
+                plt.plot(range(1, len(hist[vm]) + 1), hist[vm], label=vm)
+        plt.title('Aux Metrics'); plt.xlabel('Epochs'); plt.ylabel('Value'); plt.legend()
+    else:
+        plt.axis('off')
+        plt.text(0.5, 0.5, 'No extra metrics logged', ha='center', va='center', transform=plt.gca().transAxes)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_folder, 'training_history.png'))
+    plt.close()
+
+
+def plot_target_density(y01, name):
+    bins = 51
+    grid = np.zeros((bins, bins), dtype=np.float64)
+    xy = (np.clip(y01, 0, 1) * (bins - 1)).round().astype(int)
+    xy = np.clip(xy, 0, bins - 1)
+    np.add.at(grid, (xy[:, 1], xy[:, 0]), 1)
+    grid = gaussian_filter(grid, sigma=1.2)
+    if grid.max() > 0: grid /= grid.max()
+
+    fig, ax = plt.subplots(figsize=(6,5))
+    im = ax.imshow(grid, cmap='hot', origin='lower', extent=[0,50,0,50], vmin=0, vmax=1)
+    ax.set_title(f'Target Density: {name}')
+    fig.colorbar(im, ax=ax)
+    ax.set_xticks([0,10,20,30,40,50]); ax.set_yticks([0,10,20,30,40,50])
+    ax.set_xlim(0,50); ax.set_ylim(0,50); ax.set_aspect('equal','box')
+    fig.tight_layout()
+    fig.savefig(os.path.join(output_folder, f'target_density_{name}.png'), dpi=150)
+    plt.close(fig)
+
+def plot_pred_vs_true(true_coords, pred_coords, tag):
+    plt.figure(figsize=(6, 5))
+    plt.scatter(true_coords[:, 0], pred_coords[:, 0], s=8, alpha=0.6)
+    plt.xlabel('True X'); plt.ylabel('Pred X'); plt.title(f'Pred vs True (X) - {tag}')
+    plt.xlim(0, 50); plt.ylim(0, 50); plt.plot([0,50],[0,50]); plt.gca().set_aspect('equal','box')
+    plt.tight_layout(); plt.savefig(os.path.join(output_folder, f'pred_vs_true_x_{tag}.png')); plt.close()
+
+    plt.figure(figsize=(6, 5))
+    plt.scatter(true_coords[:, 1], pred_coords[:, 1], s=8, alpha=0.6)
+    plt.xlabel('True Y'); plt.ylabel('Pred Y'); plt.title(f'Pred vs True (Y) - {tag}')
+    plt.xlim(0, 50); plt.ylim(0, 50); plt.plot([0,50],[0,50]); plt.gca().set_aspect('equal','box')
+    plt.tight_layout(); plt.savefig(os.path.join(output_folder, f'pred_vs_true_y_{tag}.png')); plt.close()
+
+def _hist_moments_with_edges(data, edges):
+    counts, _ = np.histogram(data, bins=edges)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    total = counts.sum()
+    if total == 0:
+        return {"mean": 0.0, "var": 0.0, "std": 0.0, "edges": edges}
+    probs = counts / total
+    mean = float(np.sum(probs * centers))
+    var  = float(np.sum(probs * (centers - mean) ** 2))
+    std  = float(np.sqrt(var))
+    return {"mean": mean, "var": var, "std": std, "edges": edges}
+
+def plot_hist_with_moments(data, title_base, xlabel, out_path, bins=30, clip_percentiles=None):
+    """
+    Plots a histogram with auto data range and overlays μ and μ±σ lines.
+    Returns dict with mean/var/std and the exact edges used.
+    """
+    # Choose edges from data (optionally clipped to percentiles)
+    if clip_percentiles is None:
+        edges = np.histogram_bin_edges(data, bins=bins)  # adapts to actual min..max
+    else:
+        lo, hi = np.percentile(data, clip_percentiles)
+        if lo == hi:  # degenerate case
+            lo, hi = float(np.min(data)), float(np.max(data))
+        edges = np.linspace(lo, hi, bins + 1)
+
+    stats = _hist_moments_with_edges(data, edges)
+
+    # Plot using the exact same edges used for the stats
+    plt.figure(figsize=(12, 6))
+    plt.hist(data, bins=edges, edgecolor='black', linewidth=1.0)
+    plt.xlabel(xlabel)
+    plt.ylabel('Test Sets')
+    plt.xlim(edges[0], edges[-1])
+
+    # Overlay μ and μ±σ
+    μ, σ = stats["mean"], stats["std"]
+    ymin, ymax = plt.gca().get_ylim()
+    plt.axvline(μ, linestyle='--', linewidth=2)
+    plt.axvline(μ - σ, linestyle=':', linewidth=2)
+    plt.axvline(μ + σ, linestyle=':', linewidth=2)
+    plt.fill_between([μ - σ, μ + σ], ymin, ymax, alpha=0.08)
+
+    # Title with live numbers + small formula box
+    plt.title(f"{title_base}\nμ={μ:.3f}, σ²={stats['var']:.3f}, σ={σ:.3f}")
+    txt = r"$\sigma^2=\sum p_i(c_i-\mu)^2$ (bin-center, same bins as plot)"
+    plt.gca().text(0.99, 0.95, txt, transform=plt.gca().transAxes,
+                   ha='right', va='top',
+                   bbox=dict(facecolor='white', alpha=0.85, edgecolor='black'))
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+
+    return stats
+
+def save_heatmap_comparison(i, true_xy, pred_heatmap_50x50):
+    """GT vs Pred (50x50) — smooth, 0–1 display scale, no cross overlay."""
+    gt = make_heatmap_target_xy(true_xy[0], true_xy[1], bins=50, sigma=1.5, normalize="sum")
+
+    # predicted peak (for title coords)
+    iy, ix = np.unravel_index(np.argmax(pred_heatmap_50x50), pred_heatmap_50x50.shape)
+    px, py = idx_to_coord(ix, iy, bins=50)
+
+    # Normalize copies for display (0–1)
+    gt_disp = gt / max(gt.max(), 1e-12)
+    pred_disp = pred_heatmap_50x50 / max(pred_heatmap_50x50.max(), 1e-12)
+
+    # Optional tiny blur for softer look (display-only)
+    gt_disp = gaussian_filter(gt_disp, sigma=0.3)
+    pred_disp = gaussian_filter(pred_disp, sigma=0.3)
+
+    # Upsample for high-quality rendering
+    UP = 4
+    gt_show   = zoom(gt_disp,   UP, order=3)
+    pred_show = zoom(pred_disp, UP, order=3)
+
+    fig = plt.figure(figsize=(11,4.2), facecolor='white')
+
+    # --- Left: GT ---
+    ax1 = plt.subplot(1,2,1)
+    im1 = ax1.imshow(
+        gt_show, cmap='hot', origin='lower',
+        extent=[0,50,0,50], vmin=0.0, vmax=1.0,
+        interpolation='lanczos'
+    )
+    ax1.set_title(f'Ground Truth - X: {true_xy[0]:.1f}, Y: {true_xy[1]:.1f}')
+    ax1.set_xticks([0,10,20,30,40,50]); ax1.set_yticks([0,10,20,30,40,50])
+    ax1.set_xlim(0,50); ax1.set_ylim(0,50); ax1.set_aspect('equal','box')
+    cbar1 = fig.colorbar(im1, ax=ax1); cbar1.set_ticks([0.0, 0.5, 1.0])
+
+    # --- Right: Pred (no cross) ---
+    ax2 = plt.subplot(1,2,2)
+    im2 = ax2.imshow(
+        pred_show, cmap='hot', origin='lower',
+        extent=[0,50,0,50], vmin=0.0, vmax=1.0,
+        interpolation='lanczos'
+    )
+    ax2.set_title(f'Predicted Peak ~ X: {px:.2f}, Y: {py:.2f}')
+    ax2.set_xticks([0,10,20,30,40,50]); ax2.set_yticks([0,10,20,30,40,50])
+    ax2.set_xlim(0,50); ax2.set_ylim(0,50); ax2.set_aspect('equal','box')
+    cbar2 = fig.colorbar(im2, ax=ax2); cbar2.set_ticks([0.0, 0.5, 1.0])
+
+    fig.subplots_adjust(left=0.07, right=0.97, bottom=0.16, top=0.88, wspace=0.25)
+    out = os.path.join(output_folder, f'heatmap_pred_{i}.png')
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+
+# =======================
+# HEATMAP TARGETS
+# =======================
+def _coord_to_idx(v, bins=50):
+    return int(np.clip(round((v / 50.0) * (bins - 1)), 0, bins - 1))
+
+def idx_to_coord(ix, iy, bins=50):
+    return (ix * 50.0) / (bins - 1), (iy * 50.0) / (bins - 1)
+
+def make_heatmap_target_xy(x, y, bins=50, sigma=1.5, normalize="sum"):
+    """(bins x bins) Gaussian centered at (x,y) in 0..50; normalize 'sum' -> sum=1."""
+    ix = _coord_to_idx(x, bins=bins); iy = _coord_to_idx(y, bins=bins)
+    img = np.zeros((bins, bins), dtype=np.float32)
+    img[iy, ix] = 1.0
+    img = gaussian_filter(img, sigma=sigma)
+    if normalize == "max":
+        m = img.max()
+        if m > 0: img /= m
+    elif normalize == "sum":
+        s = img.sum()
+        if s > 0: img /= s
+    return img
+
+def batch_make_heatmaps_4d(coords_0_50, bins=50, sigma=1.5):
+    """coords -> (N, 50, 50, 1) probability maps (sum over HxW = 1)."""
+    maps = [make_heatmap_target_xy(float(x), float(y), bins=bins, sigma=sigma, normalize="sum")
+            for x, y in coords_0_50]
+    maps = np.asarray(maps, dtype=np.float32)[..., np.newaxis]  # (N, 50, 50, 1)
+    # ensure exact sum=1 (tiny numeric drift)
+    s = maps.reshape((maps.shape[0], -1)).sum(axis=1, keepdims=True)
+    maps = maps / np.maximum(s.reshape((-1,1,1,1)), 1e-8)
+    return maps.astype(np.float32)
+
+# -----------------------
+# LOSSES & REGS (HEATMAP-ONLY)
+# -----------------------
+def spatial_softmax_50x50x1(x):
+    # x: (N, 50*50) logits -> softmax over 2500 -> reshape (N,50,50,1)
+    x = tf.reshape(x, (-1, 50 * 50))
+    x = tf.nn.softmax(x, axis=-1)
+    return tf.reshape(x, (-1, 50, 50, 1))
+
+def spatial_kld(y_true, y_pred):
+    yt = tf.reshape(y_true, (-1, 50 * 50))
+    yp = tf.reshape(y_pred, (-1, 50 * 50))
+    return tf.keras.losses.KLDivergence()(yt, yp)
+
+def spatial_jsd(y_true, y_pred, eps=1e-7):
+    """Jensen–Shannon divergence between two 50x50 distributions."""
+    yt = tf.reshape(y_true, (-1, 2500))
+    yp = tf.reshape(y_pred, (-1, 2500))
+    yt = tf.clip_by_value(yt, eps, 1.0)
+    yp = tf.clip_by_value(yp, eps, 1.0)
+    m = 0.5 * (yt + yp)
+    kl = tf.keras.losses.KLDivergence(reduction=tf.keras.losses.Reduction.NONE)
+    js = 0.5 * kl(yt, m) + 0.5 * kl(yp, m)
+    return tf.reduce_mean(js)
+
+@tf.function
+def tv_penalty(y_pred):
+    """Total-variation smoothness penalty on the heatmap prediction."""
+    y = tf.reshape(y_pred, (-1, 50, 50, 1))
+    dx = y[:, :, 1:, :] - y[:, :, :-1, :]
+    dy = y[:, 1:, :, :] - y[:, :-1, :, :]
+    return tf.reduce_mean(tf.abs(dx)) + tf.reduce_mean(tf.abs(dy))
+
+# -----------------------
+# MODEL (heatmap-only output = 50x50x1)
+# -----------------------
+def create_heatmap_model(input_shape, lr=1e-3, temperature=1.0, tv_lambda=0.0):
+    inputs = layers.Input(shape=input_shape)
+
+    # Conv2D front-end
+    x = layers.Conv2D(64, 3, activation='relu', padding='same')(inputs)
+    x = layers.BatchNormalization(epsilon=1e-5)(x)
+    x = layers.MaxPooling2D(pool_size=(2,1), padding='same')(x)
+
+    x = layers.Conv2D(128, 3, activation='relu', padding='same')(x)
+    x = layers.BatchNormalization(epsilon=1e-5)(x)
+    x = layers.MaxPooling2D(pool_size=(2,1), padding='same')(x)
+
+    x = layers.Conv2D(256, 3, activation='relu', padding='same')(x)
+    x = layers.BatchNormalization(epsilon=1e-5)(x)
+    x = layers.MaxPooling2D(pool_size=(2,1), padding='same')(x)
+
+    ch = tf.keras.backend.int_shape(x)[-1]
+    x = layers.Reshape((-1, ch))(x)
+    x = layers.Bidirectional(layers.LSTM(128, return_sequences=True))(x)
+    x = layers.Bidirectional(layers.LSTM(64))(x)
+
+    x = layers.Dense(512, activation='relu', kernel_regularizer=regularizers.l2(5e-4))(x)
+    x = layers.Dropout(0.1)(x)
+    x = layers.Dense(1024, activation='relu', kernel_regularizer=regularizers.l2(5e-4))(x)
+    x = layers.Dropout(0.1)(x)
+
+    logits_flat = layers.Dense(50 * 50, activation=None, name='logits')(x)
+
+    def apply_temp(z):
+        return tf.cast(z, tf.float32) / float(temperature)
+
+    heatmap = layers.Lambda(lambda z: spatial_softmax_50x50x1(apply_temp(z)),
+                            name='heatmap_out')(logits_flat)
+
+    model = models.Model(inputs, heatmap)
+
+    # Optional TV smoothness
+    if tv_lambda > 0.0:
+        model.add_loss(tv_lambda * tv_penalty(heatmap))
+        model.add_metric(tv_penalty(heatmap), name="tv_penalty", aggregation='mean')
+
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=lr, clipnorm=1.0),
+        loss=spatial_jsd,                 # <- main training loss (JSD)
+        metrics=[spatial_kld]             # report KL as an auxiliary metric
+    )
+    return model
+
+# -----------------------
+# DATA PIPELINE
+# -----------------------
+def process_data(df):
+    df = df.copy()
+    df['Energy_Abs'] = 1 - df['Energy']
+    feature_cols = ['Scatter_X','Scatter_Y','Energy','Absorb_X','Absorb_Y','Energy_Abs']
+
+    unique_sources_df = df[['Source_X','Source_Y']].drop_duplicates()
+    unique_sources = unique_sources_df.to_numpy()
+
+    raw_inputs, raw_targets, all_sources = [], [], []
+    for sx, sy in unique_sources:
+        g = df[(df['Source_X']==sx) & (df['Source_Y']==sy)]
+        X = np.nan_to_num(g[feature_cols].to_numpy())
+        assert X.shape[0] == max_events_per_source, \
+            f"Source ({sx},{sy}) has {X.shape[0]} events, expected {max_events_per_source}"
+        raw_inputs.append(X)
+        raw_targets.append([sx, sy])   # keep 0..50
+        all_sources.append((sx, sy))
+
+    raw_inputs = np.stack(raw_inputs, axis=0).astype(np.float32)   # (N, T, F)
+    raw_targets = np.asarray(raw_targets, np.float32)              # (N, 2)
+
+    # split by unique sets
+    train_x_raw, temp_x_raw, train_coords, temp_coords, train_sources, temp_sources = train_test_split(
+        raw_inputs, raw_targets, all_sources, test_size=0.3, shuffle=True #, random_state=SEED 
+    )
+    val_x_raw, test_x_raw, val_coords, test_coords, val_sources, test_sources = train_test_split(
+        temp_x_raw, temp_coords, temp_sources, test_size=0.5, shuffle=True #, random_state=SEED
+    )
+
+    # scale features using TRAIN only
+    scaler = StandardScaler().fit(train_x_raw.reshape(-1, train_x_raw.shape[-1]))
+    def transform_block(x_raw):
+        x2d = x_raw.reshape(-1, x_raw.shape[-1])
+        x2d = scaler.transform(np.nan_to_num(x2d))
+        return x2d.reshape(x_raw.shape).astype(np.float32)
+
+    train_x = transform_block(train_x_raw)
+    val_x   = transform_block(val_x_raw)
+    test_x  = transform_block(test_x_raw)
+
+    # Conv2D front-end expects (N, T, 1, F)
+    train_x = train_x.reshape(train_x.shape[0], train_x.shape[1], 1, train_x.shape[2])
+    val_x   = val_x.reshape(val_x.shape[0],   val_x.shape[1],   1, val_x.shape[2])
+    test_x  = test_x.reshape(test_x.shape[0], test_x.shape[1],  1, test_x.shape[2])
+
+    # Make probability targets (sum=1), shape (N, 50, 50, 1)
+    train_y = batch_make_heatmaps_4d(train_coords, bins=50, sigma=1.5)
+    val_y   = batch_make_heatmaps_4d(val_coords,   bins=50, sigma=1.5)
+    test_y  = batch_make_heatmaps_4d(test_coords,  bins=50, sigma=1.5)
+
+    # logs + density plots (use normalized coords for density)
+    split_info = (
+        f"Experiment case: {case_label}\n"
+        f"Max events per source: {max_events_per_source}\n"
+        f"Train unique sets: {len(train_sources)}\n"
+        f"Validation sets: {len(val_sources)}\n"
+        f"Test sets: {len(test_sources)}\n"
+    )
+    print(split_info)
+    with open(os.path.join(output_folder, 'dataset_split_info.txt'), 'w') as f:
+        f.write(split_info)
+
+    plot_target_density(train_coords/50.0, 'train')
+    plot_target_density(val_coords/50.0, 'val')
+    plot_target_density(test_coords/50.0, 'test')
+
+    print("Shapes -> X:", train_x.shape, val_x.shape, test_x.shape,
+          "Y:", train_y.shape, val_y.shape, test_y.shape)
+
+    return (train_x, train_y, val_x, val_y, test_x, test_y,
+            train_sources, val_sources, test_sources,
+            train_coords, val_coords, test_coords)
+
+# -----------------------
+# TRAIN / EVAL
+# -----------------------
+def train_and_evaluate(df):
+    (train_x, train_y, val_x, val_y, test_x, test_y,
+     train_sources, val_sources, test_sources,
+     train_coords_0_50, val_coords_0_50, test_coords_0_50) = process_data(df)
+
+    model = create_heatmap_model(
+        input_shape=train_x.shape[1:],
+        lr=1e-4,
+        temperature=1.0,
+        tv_lambda=0.0  # e.g., 1e-4 to encourage smoothness
+    )
+    model.summary(print_fn=lambda x: print(x))
+
+    early_stopping = callbacks.EarlyStopping(monitor='val_loss', patience=60, restore_best_weights=True)
+    ckpt_best = callbacks.ModelCheckpoint(
+        os.path.join(output_folder, "best_model.keras"),
+        monitor="val_loss", save_best_only=True
+    )
+    lr_plateau = callbacks.ReduceLROnPlateau(
+        monitor="val_loss",
+        factor=0.5,
+        patience=8,
+        min_lr=1e-6,
+        cooldown=2,
+        verbose=1
+    )
+
+    tb = callbacks.TensorBoard(log_dir=os.path.join(output_folder, "tb"))
+
+    history = model.fit(
+        train_x, train_y,
+        epochs=350,
+        batch_size=32,
+        validation_data=(val_x, val_y),
+        callbacks=[early_stopping, lr_plateau, ckpt_best, tb],
+        verbose=2
+    )
+
+    plot_training_history(history)
+    # convert to JSON-serializable form
+    def _to_builtin(obj):
+        import numpy as np
+        import tensorflow as tf
+        if isinstance(obj, (np.generic,)):
+            return obj.item()
+        if isinstance(obj, (tf.Tensor,)):
+            if obj.shape.rank == 0:
+                return obj.numpy().item()
+            return obj.numpy().tolist()
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, dict):
+            return {k: _to_builtin(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_builtin(v) for v in obj]
+        return obj
+
+    hist_clean = _to_builtin(history.history)
+    with open(os.path.join(output_folder, "training_history.json"), "w") as f:
+        json.dump(hist_clean, f, indent=2)
+    
+    # Predict -> (N, 50, 50, 1) prob maps
+    pred_maps = model.predict(test_x).astype(np.float32)
+    pred_heatmaps = np.squeeze(pred_maps, axis=-1)  # (N, 50, 50)
+
+    # Extract points by argmax (for analysis only)
+    pred_coords = []
+    for i in range(pred_heatmaps.shape[0]):
+        iy, ix = np.unravel_index(np.argmax(pred_heatmaps[i]), pred_heatmaps[i].shape)
+        px, py = idx_to_coord(ix, iy, bins=50)
+        pred_coords.append([px, py])
+    pred_coords = np.asarray(pred_coords, dtype=np.float32)
+
+    true_coords = np.asarray(test_coords_0_50, dtype=np.float32)
+    diffs = pred_coords - true_coords
+    euclid = np.linalg.norm(diffs, axis=1)
+    abs_dx = np.abs(diffs[:, 0])
+    abs_dy = np.abs(diffs[:, 1])
+
+    # One place to tweak bins or clipping if you want
+    BINS = 30
+    CLIP = None  # e.g., (0.0, 99.5) to clip extreme outliers for display
+
+    x_stats = plot_hist_with_moments(
+        abs_dx,
+        title_base="Histogram of Absolute Differences for X",
+        xlabel="|dx|",
+        out_path=os.path.join(output_folder, 'x_difference_histogram_absolute.png'),
+        bins=BINS,
+        clip_percentiles=CLIP
+    )
+
+    y_stats = plot_hist_with_moments(
+        abs_dy,
+        title_base="Histogram of Absolute Differences for Y",
+        xlabel="|dy|",
+        out_path=os.path.join(output_folder, 'y_difference_histogram_absolute.png'),
+        bins=BINS,
+        clip_percentiles=CLIP
+    )
+
+    e_stats = plot_hist_with_moments(
+        euclid,
+        title_base="Euclidean Distance (GT vs Pred argmax)",
+        xlabel="Euclidean Distance",
+        out_path=os.path.join(output_folder, 'euclidean_distance_histogram.png'),
+        bins=BINS,
+        clip_percentiles=CLIP
+    )
+
+    # Console readout
+    print(f"Histogram (plotted) moments |dx|: mean={x_stats['mean']:.4f}, var={x_stats['var']:.4f}, std={x_stats['std']:.4f}")
+    print(f"Histogram (plotted) moments |dy|: mean={y_stats['mean']:.4f}, var={y_stats['var']:.4f}, std={y_stats['std']:.4f}")
+    print(f"Histogram (plotted) moments Euclid: mean={e_stats['mean']:.4f}, var={e_stats['var']:.4f}, std={e_stats['std']:.4f}")
+
+    plot_pred_vs_true(true_coords, pred_coords, tag='test')
+
+    # Save first 200 comparisons with overlayed predicted point removed
+    limit = min(200, len(true_coords))
+    for i in range(limit):
+        save_heatmap_comparison(i, true_coords[i], pred_heatmaps[i])
+
+    # Histograms
+    plt.figure(figsize=(12,6))
+    plt.hist(np.abs(diffs[:,0]), bins=30, edgecolor='black', linewidth=1.0)
+    plt.xlabel('Abs Diff X'); plt.ylabel('Test Sets'); plt.title('Abs Diff X'); plt.xlim(0,50)
+    plt.tight_layout(); plt.savefig(os.path.join(output_folder, 'x_difference_histogram_absolute.png')); plt.close()
+
+    plt.figure(figsize=(12,6))
+    plt.hist(np.abs(diffs[:,1]), bins=30, edgecolor='black', linewidth=1.0)
+    plt.xlabel('Abs Diff Y'); plt.ylabel('Test Sets'); plt.title('Abs Diff Y'); plt.xlim(0,50)
+    plt.tight_layout(); plt.savefig(os.path.join(output_folder, 'y_difference_histogram_absolute.png')); plt.close()
+
+    plt.figure(figsize=(12,6))
+    plt.hist(euclid, bins=30, edgecolor='black', linewidth=1.0)
+    plt.xlabel('Euclidean Distance'); plt.ylabel('Test Sets'); plt.title('Euclidean Distance (GT vs Pred argmax)')
+    plt.xlim(0, 70.71); plt.xticks(np.arange(0,71,10)); plt.tight_layout()
+    plt.savefig(os.path.join(output_folder, 'euclidean_distance_histogram.png')); plt.close()
+
+    # Error by true-location cell (smooth display)
+    bins = 51
+    sum_err = np.zeros((bins,bins), dtype=np.float64)
+    counts = np.zeros((bins,bins), dtype=np.float64)
+    true_idx = (np.clip(true_coords, 0, 50) / 50.0 * (bins - 1)).round().astype(int)
+    np.add.at(sum_err, (true_idx[:,1], true_idx[:,0]), euclid)
+    np.add.at(counts, (true_idx[:,1], true_idx[:,0]), 1.0)
+    mean_err = np.where(counts>0, sum_err/np.maximum(counts,1), 0.0)
+    fig, ax = plt.subplots(figsize=(6,5))
+    im = ax.imshow(mean_err, cmap='magma', origin='lower', extent=[0,50,0,50], interpolation='lanczos')
+    ax.set_title('Mean Euclidean Error by True Location'); fig.colorbar(im, ax=ax)
+    ax.set_xticks([0,10,20,30,40,50]); ax.set_yticks([0,10,20,30,40,50]); ax.set_aspect('equal','box')
+    fig.tight_layout(); fig.savefig(os.path.join(output_folder, 'mean_error_2d_map.png'), dpi=150); plt.close(fig)
+
+    # SSIM vs GT heatmaps (both sum=1)
+    ssim_values = None
+    if SKIMAGE_OK:
+        gt_maps = np.squeeze(test_y, axis=-1)  # (N,50,50)
+        ssim_values = []
+        for i in range(len(gt_maps)):
+            ssim_values.append(ssim(gt_maps[i], pred_heatmaps[i], data_range=1.0))
+        ssim_values = np.array(ssim_values, dtype=np.float32)
+        def plot_ssim_curve(vals, path):
+            plt.figure(figsize=(10,6))
+            plt.plot(range(len(vals)), vals, label="SSIM")
+            plt.xlabel("Test Set"); plt.ylabel("SSIM"); plt.title("SSIM for Test Heatmaps"); plt.legend()
+            n = len(vals); step = max(1, n//10); plt.xticks(np.arange(0, n+1, step))
+            plt.tight_layout(pad=2.0); plt.savefig(path, dpi=150, facecolor="white"); plt.close()
+        plot_ssim_curve(ssim_values, os.path.join(output_folder, "ssim_curve.png"))
+
+    # Summaries
+    avg_error = float(np.mean(euclid))
+    p90 = float(np.percentile(euclid, 90))
+    rmse = float(np.sqrt(np.mean(euclid**2)))
+    print(f"Average Euclidean Distance Error: {avg_error:.2f}")
+    print(f"90th Percentile Distance: {p90:.2f}")
+    print(f"RMSE Dist: {rmse:.2f}")
+    if ssim_values is not None:
+        print(f"SSIM (mean): {float(np.mean(ssim_values)):.3f}")
+
+    with open(os.path.join(output_folder, 'evaluation_summary.txt'), 'w') as f:
+        f.write(f"Average Euclidean Distance Error: {avg_error:.2f}\n")
+        f.write(f"|dx|: mean={x_stats['mean']:.6f}, var={x_stats['var']:.6f}, std={x_stats['std']:.6f}\n")
+        f.write(f"|dy|: mean={y_stats['mean']:.6f}, var={y_stats['var']:.6f}, std={y_stats['std']:.6f}\n")
+        f.write(f"Euclid: mean={e_stats['mean']:.6f}, var={e_stats['var']:.6f}, std={e_stats['std']:.6f}\n")
+        f.write(f"90th Percentile Distance: {p90:.2f}\n")
+        f.write(f"RMSE Dist: {rmse:.2f}\n")
+        if ssim_values is not None:
+            f.write(f"SSIM (mean): {float(np.mean(ssim_values)):.3f}\n")
+
+    # CSV per-sample
+    cols = [true_coords, pred_coords, pred_coords-true_coords, euclid.reshape(-1,1)]
+    header = "true_x,true_y,pred_x,pred_y,dx,dy,euclid"
+    if ssim_values is not None:
+        cols.append(np.asarray(ssim_values).reshape(-1,1)); header += ",ssim"
+    np.savetxt(os.path.join(output_folder, "predictions.csv"),
+               np.column_stack(cols), delimiter=",", header=header, comments="")
+
+    with open(os.path.join(output_folder, "run.json"), "w") as f:
+        json.dump({
+            "seed": SEED,
+            "max_events_per_source": max_events_per_source,
+            "case_label": case_label,
+            "optimizer": "Adam",
+            "target_type": "50x50x1 heatmap (Gaussian, sum=1)",
+            "head": "spatial softmax over 2500 -> 50x50x1",
+            "loss": "Jensen–Shannon divergence (spatial)",
+            "temperature": 1.0,
+            "tv_lambda": 0.0
+        }, f, indent=2)
+
+if __name__ == "__main__":
+    df = pd.read_csv(input_file_path)
+    train_and_evaluate(df)
+
